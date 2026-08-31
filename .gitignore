@@ -10,3 +10,6 @@ __pycache__/
 dist/
 build/
 *.spec
+
+# 运行缓存
+sprite_cache/

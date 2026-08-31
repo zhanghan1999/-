@@ -15,11 +15,12 @@ GUI（sprite_gui.py）与 CLI（sprite_cli.py）共用本引擎，保证两种�
 依赖：opencv-python、Pillow、numpy（见 requirements.txt）
 """
 
+import json
 import logging
 import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Iterator, Optional, Tuple
 
 import cv2
@@ -70,6 +71,7 @@ class Stats:
     canvas_size: Tuple[int, int] = (0, 0)      # 最终画布尺寸
     sheet_size: Tuple[int, int] = (0, 0)       # 精灵表尺寸
     output_path: str = ''        # 精灵表输出文件完整路径
+    batch_dir: str = ''          # 本次处理所属批次目录（缓存目录/批次名）
     elapsed: float = 0.0         # 总耗时（秒）
     cancelled: bool = False      # 是否被用户取消
 
@@ -352,6 +354,79 @@ def _log_summary(stats):
         logger.info('处理被取消（已保留已生成结果）')
 
 
+def _write_meta(config, stats):
+    """把本次处理参数快照与统计写入 批次目录/meta.json（供图廊展示）。
+
+    在 process_pipeline 内统一写，CLI/GUI 行为一致；失败仅告警不中断。
+    """
+    try:
+        meta = {
+            'video_path': config.video_path,
+            'video_name': os.path.splitext(os.path.basename(config.video_path))[0],
+            'created': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stats.elapsed)),
+            'params': asdict(config),
+            'stats': {
+                'sheet_size': list(stats.sheet_size),
+                'canvas_size': list(stats.canvas_size),
+                'success_frames': stats.success_frames,
+                'total_frames': stats.total_frames,
+                'attempted_frames': stats.attempted_frames,
+                'damaged_frames': stats.damaged_frames,
+                'empty_frames': stats.empty_frames,
+                'too_small_frames': stats.too_small_frames,
+                'failed_frames': stats.failed_frames,
+                'elapsed': round(stats.elapsed, 2),
+                'cancelled': stats.cancelled,
+            },
+        }
+        with open(os.path.join(config.output_dir, 'meta.json'), 'w', encoding='utf-8') as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning('meta.json 写入失败: %s', e)
+
+
+def list_cache_entries(cache_root):
+    """扫描缓存根目录一级子目录，返回图廊条目列表。
+
+    规则：只识别一级子目录中存在 sprite_sheet.png 的批次（命名约定），
+    手动放入缓存目录、符合该约定的文件夹也能被识别。
+    返回 [{batch_dir, sheet_path, meta_path, created, video_name, params, stats}]
+    按批次目录创建时间倒序排列；meta 缺失时返回空字典。
+    """
+    entries = []
+    if not cache_root or not os.path.isdir(cache_root):
+        return entries
+    for name in os.listdir(cache_root):
+        batch_dir = os.path.join(cache_root, name)
+        sheet_path = os.path.join(batch_dir, 'sprite_sheet.png')
+        if not (os.path.isdir(batch_dir) and os.path.isfile(sheet_path)):
+            continue
+        meta_path = os.path.join(batch_dir, 'meta.json')
+        meta = {}
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as f:
+                meta = json.load(f)
+        except Exception:
+            pass
+        try:
+            created = os.path.getmtime(batch_dir)
+        except OSError:
+            created = 0
+        entries.append({
+            'batch_dir': batch_dir,
+            'name': name,
+            'sheet_path': sheet_path,
+            'meta_path': meta_path,
+            'created': created,
+            'video_name': meta.get('video_name', name),
+            'params': meta.get('params', {}),
+            'stats': meta.get('stats', {}),
+            'meta': meta,
+        })
+    entries.sort(key=lambda e: e['created'], reverse=True)
+    return entries
+
+
 def process_pipeline(config, on_progress=None, on_log=None, cancel_event=None):
     """总入口：抽帧 → 去背景 → 清洗裁剪 → 拼接精灵表，返回 Stats。
 
@@ -430,6 +505,8 @@ def process_pipeline(config, on_progress=None, on_log=None, cancel_event=None):
             logger.info('中间序列帧已保存: %s（%d 张）', frames_dir, len(composed))
 
         stats.elapsed = time.time() - t0
+        stats.batch_dir = config.output_dir
+        _write_meta(config, stats)
         _log_summary(stats)
         return stats
     finally:
